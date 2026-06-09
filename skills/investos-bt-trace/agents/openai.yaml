@@ -1,0 +1,4 @@
+interface:
+  display_name: "InvestOS BT Trace"
+  short_description: "Inspect InvestOS Braintrust traces"
+  default_prompt: "Use $investos-bt-trace to inspect this Braintrust InvestOS Runtime trace."

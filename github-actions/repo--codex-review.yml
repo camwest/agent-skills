@@ -1,0 +1,775 @@
+name: "[Repo] Codex Review"
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  codex:
+    if: github.event.pull_request.draft == false
+    name: Codex Review
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      issues: read
+      pull-requests: read
+    env:
+      PR_NUMBER: ${{ github.event.pull_request.number }}
+      HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+      BASE_SHA: ${{ github.event.pull_request.base.sha }}
+      REPOSITORY: ${{ github.repository }}
+      PR_TITLE: ${{ github.event.pull_request.title }}
+      PR_BODY: ${{ github.event.pull_request.body || '' }}
+    timeout-minutes: 20
+    outputs:
+      final_message: ${{ steps.run_codex.outputs.final-message }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+        with:
+          ref: refs/pull/${{ github.event.pull_request.number }}/merge
+
+      - name: Pre-fetch base and head refs
+        run: |
+          git fetch --no-tags origin \
+            ${{ github.event.pull_request.base.ref }} \
+            +refs/pull/${{ github.event.pull_request.number }}/head
+
+      - name: Compute review range
+        run: |
+          set -euo pipefail
+          REVIEW_BASE_SHA="$(git merge-base "$BASE_SHA" "$HEAD_SHA")"
+          {
+            echo "REVIEW_BASE_SHA=$REVIEW_BASE_SHA"
+            echo "BASE_SHA=$REVIEW_BASE_SHA"
+            echo "REVIEW_RANGE=$REVIEW_BASE_SHA..$HEAD_SHA"
+          } >> "$GITHUB_ENV"
+          echo "Target base SHA: $BASE_SHA"
+          echo "Review base SHA: $REVIEW_BASE_SHA"
+          echo "Review range: $REVIEW_BASE_SHA..$HEAD_SHA"
+
+      - name: Check OpenAI key presence
+        id: key_check
+        env:
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+        run: |
+          if [ -n "$OPENAI_API_KEY" ]; then
+            echo "has_key=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "has_key=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Generate structured output schema
+        run: |
+          set -euo pipefail
+          cat <<'JSON' > codex-output-schema.json
+          {
+            "type": "object",
+            "properties": {
+              "findings": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "properties": {
+                    "title": {
+                      "type": "string",
+                      "maxLength": 100
+                    },
+                    "body": {
+                      "type": "string",
+                      "minLength": 1
+                    },
+                    "confidence_score": {
+                      "type": "number",
+                      "minimum": 0,
+                      "maximum": 1
+                    },
+                    "severity": {
+                      "type": "string",
+                      "enum": [
+                        "advisory",
+                        "important",
+                        "blocker"
+                      ]
+                    },
+                    "likelihood": {
+                      "type": "string",
+                      "enum": [
+                        "low",
+                        "medium",
+                        "high"
+                      ]
+                    },
+                    "exposure": {
+                      "type": "string",
+                      "enum": [
+                        "internal",
+                        "limited",
+                        "broad"
+                      ]
+                    },
+                    "time_horizon": {
+                      "type": "string",
+                      "enum": [
+                        "immediate",
+                        "near_term",
+                        "future_scale"
+                      ]
+                    },
+                    "reversibility": {
+                      "type": "string",
+                      "enum": [
+                        "easy",
+                        "moderate",
+                        "hard"
+                      ]
+                    },
+                    "code_location": {
+                      "type": "object",
+                      "properties": {
+                        "absolute_file_path": {
+                          "type": "string",
+                          "minLength": 1
+                        },
+                        "line_range": {
+                          "type": "object",
+                          "properties": {
+                            "start": {
+                              "type": "integer",
+                              "minimum": 1
+                            },
+                            "end": {
+                              "type": "integer",
+                              "minimum": 1
+                            }
+                          },
+                          "required": [
+                            "start",
+                            "end"
+                          ],
+                          "additionalProperties": false
+                        }
+                      },
+                      "required": [
+                        "absolute_file_path",
+                        "line_range"
+                      ],
+                      "additionalProperties": false
+                    }
+                  },
+                  "required": [
+                    "title",
+                    "body",
+                    "confidence_score",
+                    "severity",
+                    "likelihood",
+                    "exposure",
+                    "time_horizon",
+                    "reversibility",
+                    "code_location"
+                  ],
+                  "additionalProperties": false
+                }
+              },
+              "merge_recommendation": {
+                "type": "string",
+                "enum": [
+                  "clear",
+                  "merge_with_followup",
+                  "block"
+                ]
+              },
+              "summary": {
+                "type": "string",
+                "minLength": 1
+              },
+              "overall_confidence_score": {
+                "type": "number",
+                "minimum": 0,
+                "maximum": 1
+              }
+            },
+            "required": [
+              "findings",
+              "merge_recommendation",
+              "summary",
+              "overall_confidence_score"
+            ],
+            "additionalProperties": false
+          }
+          JSON
+
+      - name: Write PR discussion context
+        uses: actions/github-script@v7
+        with:
+          github-token: ${{ github.token }}
+          script: |
+            const fs = require("node:fs");
+
+            const query = `
+              query PrDiscussionContext($owner: String!, $repo: String!, $number: Int!) {
+                repository(owner: $owner, name: $repo) {
+                  pullRequest(number: $number) {
+                    number
+                    title
+                    url
+                    state
+                    isDraft
+                    reviewDecision
+                    headRefName
+                    headRefOid
+                    baseRefName
+                    baseRefOid
+                    author {
+                      login
+                    }
+                    comments(first: 100) {
+                      nodes {
+                        author {
+                          login
+                        }
+                        body
+                        createdAt
+                        updatedAt
+                        url
+                      }
+                    }
+                    reviews(first: 100) {
+                      nodes {
+                        databaseId
+                        author {
+                          login
+                        }
+                        state
+                        body
+                        submittedAt
+                        url
+                        commit {
+                          oid
+                        }
+                      }
+                    }
+                    reviewThreads(first: 100) {
+                      nodes {
+                        isResolved
+                        isOutdated
+                        path
+                        line
+                        startLine
+                        diffSide
+                        comments(first: 50) {
+                          nodes {
+                            databaseId
+                            author {
+                              login
+                            }
+                            body
+                            createdAt
+                            updatedAt
+                            outdated
+                            diffHunk
+                            url
+                            replyTo {
+                              databaseId
+                            }
+                            pullRequestReview {
+                              databaseId
+                              state
+                              commit {
+                                oid
+                              }
+                            }
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            `;
+
+            const data = await github.graphql(query, {
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              number: context.payload.pull_request.number,
+            });
+
+            fs.writeFileSync(
+              "codex-pr-context.json",
+              `${JSON.stringify(data.repository.pullRequest, null, 2)}\n`
+            );
+
+      - name: Build Codex review prompt
+        run: |
+          set -euo pipefail
+          PROMPT_PATH="codex-prompt.md"
+          DIFF_CHAR_BUDGET=800000
+          {
+            printf '%s\n' "You are acting as a reviewer for a proposed code change made by another engineer."
+            printf '%s\n' "Your goal is to surface real issues while keeping a pragmatic merge bar for a fast-moving startup team."
+            printf '%s\n' "Be thorough in analysis and selective in what you escalate."
+            printf '%s\n' "Flag only actionable issues introduced by the pull request."
+            printf '%s\n' "The authoritative PR-introduced diff is REVIEW_BASE_SHA..HEAD_SHA from the prompt metadata below."
+            printf '%s\n' "In this job, BASE_SHA is intentionally set to REVIEW_BASE_SHA so git diff BASE_SHA HEAD_SHA is safe."
+            printf '%s\n' "Never substitute the target branch tip as the left side of review diffs; stale PRs make that include unrelated target-branch changes."
+            printf '%s\n' "If you inspect extra repository context, do not report findings in files absent from the authoritative changed-file list."
+            printf '%s\n' "Before reviewing, inspect ./codex-pr-context.json for prior review discussion, inline comments, resolved/dismissed state, and prior reviews. Treat it as context, not as an automatic decision."
+            printf '%s\n' "Use the pull request title and description as a weak-to-moderate prior about rollout context, exposure, rollback, observability, and acceptable follow-up work."
+            printf '%s\n' "Do not trust PR-description context if contradicted by the diff; call out mismatches explicitly."
+            printf '%s\n' "Block only for high-confidence, near-term issues with meaningful user, business, security, auth, privacy, or data-integrity impact."
+            printf '%s\n' "Prefer merge_with_followup for issues that are bounded, reversible, observable, low-likelihood, limited in exposure, or future-scale."
+            printf '%s\n' "Advisory findings should not drive a block recommendation."
+            printf '%s\n' "Do not block on speculative concerns, architecture preferences, hypothetical future-scale limits, or unshipped backward-compat issues unless the diff is already wrong at current scale."
+            printf '%s\n' "When you flag an issue, provide a short, direct explanation and cite the affected file and line range."
+            printf '%s\n' "For each finding, assess severity, likelihood, exposure, time horizon, and reversibility."
+            printf '%s\n' "After listing findings, produce a merge recommendation of clear, merge_with_followup, or block, with a concise summary and a confidence score between 0 and 1."
+            printf '%s\n' "Ensure that file citations and line numbers are exactly correct using the tools available; if they are incorrect your comments will be rejected."
+          } > "$PROMPT_PATH"
+          {
+            echo ""
+            echo "Repository review policy:"
+            echo "- Default bias: optimize for iteration speed while protecting real user and business risk."
+            echo "- Thorough analysis is valuable; blocking is reserved for high-confidence, near-term, meaningful harm."
+            echo "- Prefer merge_with_followup when rollback is easy, blast radius is limited, or the issue is observable."
+            echo "- Internal or operational tooling can still block, but only when impact is meaningful and near-term."
+            echo ""
+            echo "Repository: ${REPOSITORY}"
+            echo "Pull Request #: ${PR_NUMBER}"
+            echo "Base ref: ${{ github.event.pull_request.base.ref }}"
+            echo "Head ref: ${{ github.event.pull_request.head.ref }}"
+            echo "Base SHA (review base): ${BASE_SHA}"
+            echo "Review base SHA: ${REVIEW_BASE_SHA}"
+            echo "Head SHA: ${HEAD_SHA}"
+            echo "Authoritative review range: ${REVIEW_RANGE}"
+            echo ""
+            echo "Important diff instruction:"
+            echo "Use git diff ${REVIEW_BASE_SHA} ${HEAD_SHA} for PR-introduced changes."
+            echo "Do not replace ${REVIEW_BASE_SHA} with the target branch tip; for stale PRs that includes unrelated target-branch changes."
+            echo ""
+            echo "Pull request title:"
+            printf '%s\n' "${PR_TITLE}"
+            echo ""
+            echo "Pull request description:"
+            if [ -n "${PR_BODY}" ]; then
+              printf '%s\n' "${PR_BODY}"
+            else
+              echo "(empty)"
+            fi
+            echo "Changed files (authoritative):"
+            git --no-pager diff --name-status "${REVIEW_BASE_SHA}" "${HEAD_SHA}"
+            echo ""
+            echo "Unified diff (context=5):"
+            git --no-pager diff --no-patch --stat=200 "${REVIEW_BASE_SHA}" "${HEAD_SHA}" > "$RUNNER_TEMP/diffstat.txt"
+            git --no-pager diff --unified=5 "${REVIEW_BASE_SHA}" "${HEAD_SHA}" > "$RUNNER_TEMP/full.diff"
+            cat "$RUNNER_TEMP/diffstat.txt"
+            echo ""
+            mkdir -p "$RUNNER_TEMP/diff-chunks"
+            awk -v outdir="$RUNNER_TEMP/diff-chunks" '
+              /^diff --git / {
+                file_index += 1;
+                path = sprintf("%s/chunk-%05d.diff", outdir, file_index);
+              }
+              path != "" {
+                print > path;
+              }
+            ' "$RUNNER_TEMP/full.diff"
+
+            : > "$RUNNER_TEMP/truncated.diff"
+            : > "$RUNNER_TEMP/omitted-files.txt"
+            current_bytes=0
+            included_count=0
+            omitted_count=0
+            budget_exhausted=false
+
+            for chunk in "$RUNNER_TEMP"/diff-chunks/chunk-*.diff; do
+              [ -e "$chunk" ] || break
+              chunk_bytes=$(wc -c < "$chunk" | tr -d '[:space:]')
+              chunk_file=$(sed -n '1s#^diff --git a/\(.*\) b/.*$#\1#p' "$chunk")
+
+              if [ "$budget_exhausted" = true ] || {
+                [ "$included_count" -gt 0 ] &&
+                [ $((current_bytes + chunk_bytes)) -gt "$DIFF_CHAR_BUDGET" ];
+              }; then
+                budget_exhausted=true
+                printf '%s\n' "$chunk_file" >> "$RUNNER_TEMP/omitted-files.txt"
+                omitted_count=$((omitted_count + 1))
+                continue
+              fi
+
+              cat "$chunk" >> "$RUNNER_TEMP/truncated.diff"
+              current_bytes=$((current_bytes + chunk_bytes))
+              included_count=$((included_count + 1))
+            done
+
+            cat "$RUNNER_TEMP/truncated.diff"
+
+            if [ "$omitted_count" -gt 0 ]; then
+              echo ""
+              echo "[diff truncated]"
+              echo "Included $included_count file patch(es) within a $DIFF_CHAR_BUDGET character budget."
+              echo "Omitted $omitted_count additional file patch(es):"
+              sed 's/^/- /' "$RUNNER_TEMP/omitted-files.txt"
+            fi
+          } >> "$PROMPT_PATH"
+
+      - name: Run Codex
+        id: run_codex
+        if: steps.key_check.outputs.has_key == 'true'
+        uses: openai/codex-action@v1
+        with:
+          openai-api-key: ${{ secrets.OPENAI_API_KEY }}
+          codex-version: 0.122.0
+          model: gpt-5.5
+          effort: high
+          prompt-file: codex-prompt.md
+          output-schema-file: codex-output-schema.json
+          output-file: codex-output.json
+          safety-strategy: drop-sudo
+          sandbox: read-only
+
+      - name: Upload Codex output artifact
+        if: ${{ always() }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: codex-output
+          path: codex-output.json
+          if-no-files-found: ignore
+
+  post_feedback:
+    name: Post Feedback
+    runs-on: ubuntu-latest
+    needs: codex
+    if: needs.codex.outputs.final_message != ''
+    permissions:
+      pull-requests: write
+    steps:
+      - name: Download Codex output artifact
+        continue-on-error: true
+        uses: actions/download-artifact@v8
+        with:
+          name: codex-output
+          path: .
+
+      - name: Post inline review comments
+        uses: actions/github-script@v7
+        with:
+          github-token: ${{ github.token }}
+          script: |
+            const fs = require("node:fs");
+            const pathModule = require("node:path");
+            const severityRank = {
+              blocker: 0,
+              important: 1,
+              advisory: 2,
+            };
+
+            async function getChangedFiles() {
+              const files = await github.paginate(github.rest.pulls.listFiles, {
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                pull_number: context.payload.pull_request.number,
+                per_page: 100,
+              });
+              return new Set(files.map((file) => file.filename));
+            }
+
+            function normalizeWorkspacePath(rawPath) {
+              if (!rawPath) return null;
+
+              let normalizedPath = String(rawPath).replace(/\\/g, "/");
+              if (pathModule.isAbsolute(normalizedPath)) {
+                const workspace = process.env.GITHUB_WORKSPACE;
+                if (workspace) {
+                  const relativePath = pathModule.relative(workspace, normalizedPath).replace(/\\/g, "/");
+                  if (relativePath && !relativePath.startsWith("..") && !pathModule.isAbsolute(relativePath)) {
+                    normalizedPath = relativePath;
+                  }
+                }
+              }
+
+              normalizedPath = normalizedPath.replace(/^\.\/+/, "");
+              if (!normalizedPath || normalizedPath.startsWith("..")) return null;
+
+              return normalizedPath;
+            }
+
+            function shouldPostInline(finding) {
+              const confidence = Number(finding?.confidence_score);
+              if (finding?.severity === "blocker") {
+                return confidence >= 0.8;
+              }
+
+              return (
+                finding?.severity === "important" &&
+                confidence >= 0.9 &&
+                finding?.time_horizon === "immediate" &&
+                finding?.likelihood === "high"
+              );
+            }
+
+            const outputPath = "codex-output.json";
+            if (!fs.existsSync(outputPath)) {
+              core.info("codex-output.json not found; skipping inline comments.");
+              return;
+            }
+
+            const raw = fs.readFileSync(outputPath, "utf8").trim();
+            if (!raw) {
+              core.info("codex-output.json is empty; skipping inline comments.");
+              return;
+            }
+
+            const parsed = JSON.parse(raw);
+            const findings = Array.isArray(parsed.findings)
+              ? parsed.findings
+                  .filter(shouldPostInline)
+                  .sort((left, right) => {
+                    const severityDelta =
+                      (severityRank[left?.severity] ?? 99) -
+                      (severityRank[right?.severity] ?? 99);
+                    if (severityDelta !== 0) return severityDelta;
+                    return (
+                      Number(right?.confidence_score ?? 0) -
+                      Number(left?.confidence_score ?? 0)
+                    );
+                  })
+              : [];
+            const commitId = context.payload.pull_request.head.sha;
+            const changedFiles = await getChangedFiles();
+
+            for (const finding of findings) {
+              const location = finding?.code_location;
+              const range = location?.line_range;
+              const rawPath = location?.absolute_file_path;
+              const endLine = Number(range?.end);
+              const startLine = Number(range?.start);
+              if (!rawPath || !Number.isInteger(endLine) || endLine < 1) {
+                core.info(`Skipping finding with invalid location: ${finding?.title ?? "(untitled)"}`);
+                continue;
+              }
+
+              const normalizedPath = normalizeWorkspacePath(rawPath);
+              if (!normalizedPath) {
+                core.warning(
+                  `Skipping finding with path outside workspace: ${String(rawPath)} (${finding?.title ?? "(untitled)"})`
+                );
+                continue;
+              }
+              if (!changedFiles.has(normalizedPath)) {
+                core.warning(
+                  `Skipping finding outside authoritative changed files: ${normalizedPath} (${finding?.title ?? "(untitled)"})`
+                );
+                continue;
+              }
+
+              const bodyParts = [];
+              if (finding?.title) bodyParts.push(String(finding.title));
+              if (finding?.body) bodyParts.push(String(finding.body));
+              if (typeof finding?.confidence_score === "number") {
+                bodyParts.push(`Confidence: ${finding.confidence_score}`);
+              }
+              if (finding?.severity) bodyParts.push(`Severity: ${finding.severity}`);
+              if (finding?.likelihood) bodyParts.push(`Likelihood: ${finding.likelihood}`);
+              if (finding?.exposure) bodyParts.push(`Exposure: ${finding.exposure}`);
+              if (finding?.time_horizon) {
+                bodyParts.push(`Horizon: ${finding.time_horizon}`);
+              }
+              if (finding?.reversibility) {
+                bodyParts.push(`Reversibility: ${finding.reversibility}`);
+              }
+              const body = bodyParts.join("\n\n") || "Codex finding";
+
+              const params = {
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                pull_number: context.payload.pull_request.number,
+                commit_id: commitId,
+                path: normalizedPath,
+                line: endLine,
+                side: "RIGHT",
+                body,
+              };
+
+              if (Number.isInteger(startLine) && startLine >= 1 && startLine !== endLine) {
+                params.start_line = startLine;
+                params.start_side = "RIGHT";
+              }
+
+              try {
+                await github.rest.pulls.createReviewComment(params);
+              } catch (error) {
+                core.warning(`Failed to post inline comment for ${normalizedPath}:${endLine}: ${error.message}`);
+              }
+            }
+
+      - name: Submit Codex review
+        uses: actions/github-script@v7
+        with:
+          github-token: ${{ github.token }}
+          script: |
+            const fs = require("node:fs");
+            const pathModule = require("node:path");
+            const reviewEventByRecommendation = {
+              clear: "APPROVE",
+              merge_with_followup: "COMMENT",
+              block: "REQUEST_CHANGES",
+            };
+            const severityRank = {
+              blocker: 0,
+              important: 1,
+              advisory: 2,
+            };
+
+            async function getChangedFiles() {
+              const files = await github.paginate(github.rest.pulls.listFiles, {
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                pull_number: context.payload.pull_request.number,
+                per_page: 100,
+              });
+              return new Set(files.map((file) => file.filename));
+            }
+
+            function normalizeWorkspacePath(rawPath) {
+              if (!rawPath) return null;
+
+              let normalizedPath = String(rawPath).replace(/\\/g, "/");
+              if (pathModule.isAbsolute(normalizedPath)) {
+                const workspace = process.env.GITHUB_WORKSPACE;
+                if (workspace) {
+                  const relativePath = pathModule.relative(workspace, normalizedPath).replace(/\\/g, "/");
+                  if (relativePath && !relativePath.startsWith("..") && !pathModule.isAbsolute(relativePath)) {
+                    normalizedPath = relativePath;
+                  }
+                }
+              }
+
+              normalizedPath = normalizedPath.replace(/^\.\/+/, "");
+              if (!normalizedPath || normalizedPath.startsWith("..")) return null;
+
+              return normalizedPath;
+            }
+
+            function normalizeRecommendation(recommendation, findings) {
+              if (findings.some((finding) => finding?.severity === "blocker")) {
+                return recommendation === "clear" ? "merge_with_followup" : recommendation;
+              }
+
+              if (findings.length > 0) {
+                return recommendation === "block" ? "merge_with_followup" : recommendation;
+              }
+
+              return "clear";
+            }
+
+            function formatFinding(finding) {
+              const parts = [];
+              if (finding?.severity) parts.push(`severity: ${finding.severity}`);
+              if (finding?.likelihood) parts.push(`likelihood: ${finding.likelihood}`);
+              if (finding?.exposure) parts.push(`exposure: ${finding.exposure}`);
+              if (finding?.time_horizon) {
+                parts.push(`horizon: ${finding.time_horizon}`);
+              }
+              if (finding?.reversibility) {
+                parts.push(`reversibility: ${finding.reversibility}`);
+              }
+              const suffix = parts.length > 0 ? ` (${parts.join(", ")})` : "";
+              return `- ${finding?.title ?? "Untitled finding"}${suffix}\n  ${finding?.body ?? ""}`;
+            }
+
+            const outputPath = "codex-output.json";
+            if (!fs.existsSync(outputPath)) {
+              core.info("codex-output.json not found; skipping summary comment.");
+              return;
+            }
+
+            const raw = fs.readFileSync(outputPath, "utf8").trim();
+            if (!raw) {
+              core.info("codex-output.json is empty; skipping summary comment.");
+              return;
+            }
+
+            const parsed = JSON.parse(raw);
+            const shortSha = context.payload.pull_request.head.sha.slice(0, 7);
+            const rawRecommendation = String(parsed.merge_recommendation ?? "unknown");
+            const changedFiles = await getChangedFiles();
+            let ignoredFindingCount = 0;
+            const findings = Array.isArray(parsed.findings)
+              ? parsed.findings.filter((finding) => {
+                  const normalizedPath = normalizeWorkspacePath(finding?.code_location?.absolute_file_path);
+                  if (normalizedPath && changedFiles.has(normalizedPath)) {
+                    return true;
+                  }
+
+                  ignoredFindingCount += 1;
+                  core.warning(
+                    `Ignoring finding outside authoritative changed files: ${normalizedPath ?? "(invalid path)"} (${finding?.title ?? "(untitled)"})`
+                  );
+                  return false;
+                })
+              : [];
+            const recommendation =
+              ignoredFindingCount > 0 ? normalizeRecommendation(rawRecommendation, findings) : rawRecommendation;
+            const reviewEvent = reviewEventByRecommendation[recommendation] ?? "COMMENT";
+            const explanation =
+              ignoredFindingCount > 0
+                ? findings.length > 0
+                  ? "Codex reported the PR-introduced findings below. Findings outside the authoritative PR changed-file list were ignored because this PR may be stale relative to the target branch."
+                  : "Codex produced finding(s) outside the authoritative PR changed-file list; those are ignored because this PR may be stale relative to the target branch. No remaining PR-introduced blocker was found."
+                : (parsed.summary ?? "No summary provided.");
+            const confidence = parsed.overall_confidence_score ?? "n/a";
+            const sortedFindings = findings.sort((left, right) => {
+              const severityDelta =
+                (severityRank[left?.severity] ?? 99) -
+                (severityRank[right?.severity] ?? 99);
+              if (severityDelta !== 0) return severityDelta;
+              return (
+                Number(right?.confidence_score ?? 0) -
+                Number(left?.confidence_score ?? 0)
+              );
+            });
+            const counts = {
+              blocker: sortedFindings.filter((finding) => finding?.severity === "blocker").length,
+              important: sortedFindings.filter((finding) => finding?.severity === "important").length,
+              advisory: sortedFindings.filter((finding) => finding?.severity === "advisory").length,
+            };
+            const highlightedFindings = sortedFindings
+              .filter((finding) => finding?.severity === "blocker" || finding?.severity === "important")
+              .slice(0, 5)
+              .map(formatFinding);
+            const advisoryFindings = sortedFindings
+              .filter((finding) => finding?.severity === "advisory")
+              .slice(0, 3)
+              .map(formatFinding);
+            const bodyParts = [
+              `### Codex review (${shortSha})`,
+              `Recommendation: ${recommendation}`,
+              `Review event: ${reviewEvent}`,
+              `Confidence: ${confidence}`,
+              explanation,
+              `Counts: ${counts.blocker} blocker, ${counts.important} important, ${counts.advisory} advisory`,
+            ];
+            if (ignoredFindingCount > 0) {
+              bodyParts.push(`Ignored ${ignoredFindingCount} finding(s) outside the authoritative changed-file list.`);
+            }
+
+            if (highlightedFindings.length > 0) {
+              bodyParts.push(`Highlighted findings:\n${highlightedFindings.join("\n")}`);
+            }
+
+            if (advisoryFindings.length > 0) {
+              bodyParts.push(`Advisories:\n${advisoryFindings.join("\n")}`);
+            }
+
+            await github.rest.pulls.createReview({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              pull_number: context.payload.pull_request.number,
+              commit_id: context.payload.pull_request.head.sha,
+              event: reviewEvent,
+              body: bodyParts.join("\n\n"),
+            });

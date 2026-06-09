@@ -1,0 +1,4 @@
+interface:
+  display_name: "Tilt Demo Video"
+  short_description: "Record authenticated Tilt demos"
+  default_prompt: "Use $demo-video to authenticate, record, inspect, and validate a Tilt demo video."

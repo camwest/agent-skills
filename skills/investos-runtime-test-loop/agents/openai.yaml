@@ -1,0 +1,4 @@
+interface:
+  display_name: "InvestOS Runtime Test Loop"
+  short_description: "Debug InvestOS runs with local repro loops"
+  default_prompt: "Use $investos-runtime-test-loop to investigate this InvestOS run/session behavior, patch the right layer, and validate with a multi-case local probe matrix rather than one prompt/probe."
